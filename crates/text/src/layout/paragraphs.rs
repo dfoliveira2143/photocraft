@@ -1,4 +1,4 @@
-use super::*;
+use super::{CharStyle, Layout, PositionedLayoutItem, Range, RunBrush};
 
 /// Photoshop's default tab stops: every half inch, measured from the anchor of point text or the
 /// left edge of a paragraph box. PSD type carries no custom tab stops, so these are the only ones.
@@ -33,8 +33,8 @@ pub(super) fn tab_widths(layout: &Layout<RunBrush>, tabs: &[usize], styles: &[Ch
                 continue;
             }
             seen.push(run.index());
-            let scale = styles.get(gr.style().brush.0 as usize).map_or(1.0, |st| if st.horizontal_scale > 0.0 { st.horizontal_scale } else { 1.0 });
-            for c in run.visual_clusters() {
+            let scales = super::lines::cluster_scales(run, styles);
+            for (c, &scale) in run.visual_clusters().zip(&scales) {
                 let advance = c.advance();
                 match tabs.binary_search(&c.text_range().start).ok().and_then(|i| out.get_mut(i)) {
                     Some(t) => {
