@@ -1,5 +1,6 @@
 use super::texels::texels;
-use super::*;
+use super::{egui_wgpu, wgpu};
+use crate::render_path::CpuReason;
 
 /// A CPU composite as the canvas texture stores it (`display`'s encoding; as is without one).
 pub(super) fn texture_buffer<'a>(
@@ -31,6 +32,8 @@ pub struct Refresh {
     /// Pixels refreshed.
     pub px: u64,
     pub composite_ms: f64,
+    /// Time spent on a failed GPU composite attempt before CPU fallback.
+    pub gpu_attempt_ms: f64,
     pub upload_ms: f64,
     /// Layer tiles the wgpu compositor uploaded.
     pub uploads: u64,
@@ -43,7 +46,7 @@ pub struct Refresh {
     /// document under-reports by more than the few per cent of a warm one.
     pub gpu: Option<photocraft_gpu::GpuTiming>,
     /// Why the wgpu compositor wasn't used.
-    pub fallback: Option<String>,
+    pub fallback: Option<CpuReason>,
 }
 
 /// How the app creates its wgpu device: egui's defaults clamped to the adapter's supported limits,
@@ -85,7 +88,19 @@ pub fn device_descriptor(adapter: &wgpu::Adapter) -> wgpu::DeviceDescriptor<'sta
         label: Some("photocraft wgpu device"),
         required_limits: device_limits(adapter),
         required_features: timing_features(adapter),
+        memory_hints: memory_hints(adapter.get_info().device_type),
         ..Default::default()
+    }
+}
+
+/// Allocator blocks of 8 MB on an integrated GPU: larger textures, such as a layer page, then get
+/// memory of their own, which goes back to the system when they are freed. In the default blocks
+/// (up to 256 MB) one small neighbour keeps the whole block, in the memory the document needs.
+fn memory_hints(device: wgpu::DeviceType) -> wgpu::MemoryHints {
+    const BLOCK: u64 = 8 << 20;
+    match device {
+        wgpu::DeviceType::IntegratedGpu => wgpu::MemoryHints::Manual { suballocated_device_memory_block_size: BLOCK..BLOCK },
+        _ => wgpu::MemoryHints::Performance,
     }
 }
 

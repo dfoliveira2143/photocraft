@@ -3,6 +3,113 @@ use photocraft_color::{ColorMode, PixelFormat, SampleType};
 use photocraft_raster::Surface;
 
 #[test]
+fn convolution_rows_match_explicit_zero_padding() {
+    let out = Rect::new(-5, 2, 8, 11);
+    let inner = Rect::new(-3, 4, 6, 9);
+    let k = gaussian_kernel(1.0);
+    for ch in [1, 4, 6] {
+        let mut image = Image::new(inner, ch);
+        for (i, v) in image.data.iter_mut().enumerate() {
+            *v = (i % 13) as f32 / 8.0;
+        }
+        let padded_rect = out.inflate((k.len() / 2) as i32);
+        let padded = Image { rect: padded_rect, ch, data: image.crop(padded_rect) };
+        for alpha in [false, true] {
+            let expected = conv_sep(&padded, out, &k, &k, alpha);
+            let actual = conv_sep(&image, out, &k, &k, alpha);
+            assert_eq!(actual, expected, "channels={ch}, alpha={alpha}");
+        }
+    }
+}
+
+/// Both the direct kernel and the wide box passes must leave full mask coverage exact, even
+/// after the running window has crossed a painted region.
+#[test]
+fn gaussian_preserves_white_outside_the_reach_of_a_mask_stroke() {
+    let canvas = Rect::new(0, 0, 160, 128);
+    let mut mask = Surface::with_default(PixelFormat::new(ColorMode::Grayscale, SampleType::F32, false), &[1.0]);
+    mask.fill_rect(Rect::new(10, 10, 30, 30), &[0.2]);
+    for radius in [12.0, 5.0, 3.0, 0.7] {
+        let params = FilterParams::GaussianBlur { radius };
+        let blurred = crate::apply_in(&mask, &params, canvas, canvas, None, canvas);
+        assert!(blurred.sample_channel(30, 20, 0) < 1.0);
+        for (x, y) in [(100, 20), (20, 100), (100, 100)] {
+            assert_eq!(blurred.sample_channel(x, y, 0), 1.0, "radius {radius} at {x},{y}");
+        }
+    }
+}
+
+/// #8544, rendered: Gaussian Blur at 0.1–0.3 px through the filter itself (the direct-kernel
+/// path) visibly softens a hard edge, more with each step, as the kernel predicts.
+#[test]
+fn small_gaussian_radii_soften_a_rendered_edge() {
+    let canvas = Rect::new(0, 0, 20, 4);
+    let mut s = Surface::new(PixelFormat::RGBA8);
+    s.fill_rect(canvas, &[0.0, 0.0, 0.0, 1.0]);
+    s.fill_rect(Rect::new(10, 0, 20, 4), &[1.0, 1.0, 1.0, 1.0]);
+    let mut last = 0.0f32;
+    for radius in [0.1f32, 0.2, 0.3] {
+        let p = FilterParams::GaussianBlur { radius };
+        assert!(box_widths(&p).is_none(), "the direct-kernel path");
+        let out = crate::apply(&s, &p, canvas, canvas, None);
+        // The last black pixel takes the white side's share of the kernel.
+        let got = out.pixel(9, 1)[0];
+        let k = gaussian_blur_kernel(radius);
+        let want: f32 = k[k.len() / 2 + 1..].iter().sum();
+        assert!((got - want).abs() <= 1.0 / 255.0, "radius {radius}: {got} vs {want}");
+        assert!(got >= 1.0 / 255.0 && got > last, "radius {radius}: {got} after {last}");
+        last = got;
+    }
+}
+
+/// #8544: Gaussian Blur spreads a hard edge for every radius from 0.1, growing smoothly
+/// with the radius (no dead zone up to 0.3, then a jump); from 1 up the kernel is unchanged.
+#[test]
+fn small_gaussian_radii_blur_smoothly() {
+    let spread = |k: &[f32]| {
+        let r = (k.len() / 2) as f32;
+        k.iter().enumerate().map(|(i, w)| w * (i as f32 - r).powi(2)).sum::<f32>()
+    };
+    let mut last = 0.0f32;
+    for step in 1..=20 {
+        let radius = step as f32 * 0.05;
+        let k = gaussian_blur_kernel(radius);
+        assert!((k.iter().sum::<f32>() - 1.0).abs() < 1e-5, "normalised at {radius}");
+        if radius < 1.0 {
+            assert!((spread(&k) - radius * radius).abs() < 1e-4, "variance at {radius}: {}", spread(&k));
+        }
+        // A hard 0 → 1 edge: the first pixel past it takes the kernel's tail beyond the centre.
+        let c = k.len() / 2;
+        let edge: f32 = k[c + 1..].iter().sum();
+        assert!(edge > last, "radius {radius}: edge {edge} after {last}");
+        if radius > 0.1 {
+            assert!(edge - last < 0.05, "radius {radius}: jump {} from {last}", edge - last);
+        }
+        last = edge;
+    }
+    assert!(gaussian_blur_kernel(0.1).len() >= 3, "0.1 blurs");
+    // No step where the variance-matched range hands over to plain sampling.
+    let edge = |r: f32| {
+        let k = gaussian_blur_kernel(r);
+        k[k.len() / 2 + 1..].iter().sum::<f32>()
+    };
+    assert!((edge(0.999) - edge(1.0)).abs() < 0.005, "{} vs {}", edge(0.999), edge(1.0));
+    // No dip where a per-radius width used to add taps (1/3 and 2/3).
+    for pair in [(0.33f32, 0.34f32), (0.66, 0.67)] {
+        assert!(edge(pair.1) > edge(pair.0), "edge falls from {} to {}", pair.0, pair.1);
+    }
+    // Exact variance right up to the hand-over, past where `gaussian_kernel` changes width.
+    for radius in [0.98f32, 0.995, 0.998, 0.9995] {
+        let k = gaussian_blur_kernel(radius);
+        assert!((spread(&k) - radius * radius).abs() < 2e-5, "variance at {radius}: {}", spread(&k));
+    }
+    for radius in [1.0, 1.5, 3.0, 4.0] {
+        assert_eq!(gaussian_blur_kernel(radius), gaussian_kernel(radius), "{radius}");
+    }
+    assert_eq!(gaussian_blur_kernel(0.0), vec![1.0]);
+}
+
+#[test]
 fn radial_blur_samples_large_arcs_beyond_64_intervals() {
     let bounds = Rect::new(0, 0, 1000, 1000);
     let out = Rect::new(999, 500, 1000, 501);
@@ -41,8 +148,8 @@ fn radial_blur_samples_large_arcs_beyond_64_intervals() {
         }
     };
     let actual = radial(&img, out, &ctx, 100.0, RadialMethod::Spin, RadialQuality::Good, (0.5, 0.5))[0];
-    let expected = average_samples(&img, out, &ctx, |x, y, pts| sample_path(x, y, pts, 8192))[0];
-    let coarse = average_samples(&img, out, &ctx, |x, y, pts| sample_path(x, y, pts, 64))[0];
+    let expected = average_samples(&img, out, &ctx, (Edge::Repeat, ctx.bounds), |x, y, pts| sample_path(x, y, pts, 8192))[0];
+    let coarse = average_samples(&img, out, &ctx, (Edge::Repeat, ctx.bounds), |x, y, pts| sample_path(x, y, pts, 64))[0];
 
     assert!(actual > 0.001, "dense radial samples should resolve the bright patch, got {actual}");
     assert!((actual - expected).abs() < 0.0015, "radial result {actual} differs from dense reference {expected}");
@@ -92,7 +199,7 @@ fn box_gaussian_matches_exact_kernel() {
     let out = Rect::new(0, 0, 120, 8);
     let k = gaussian_kernel(12.0);
     let exact = conv_sep(&img, out, &k, &k, true);
-    let fast = box_passes(&img, out, true, &boxes_for_gauss(12.0, 3));
+    let fast = box_passes(&img, out, true, &boxes_for_gauss(12.0, 3), true);
     let err = exact.iter().zip(&fast).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
     assert!(err < 0.02, "max error {err}");
     assert_eq!(boxes_for_gauss(10.0, 3).len(), 3);
@@ -134,7 +241,7 @@ fn direct_boxes(img: &Image, out: Rect, boxes: &[usize], alpha: bool) -> Vec<f32
         let rect = out.inflate(left);
         cur = Image { rect, ch: img.ch, data: conv_sep(&cur, rect, &k, &k, alpha) };
     }
-    cur.data
+    cur.into_data()
 }
 
 /// Noisy pixels over `r` (alpha varying, some fully transparent).
@@ -171,8 +278,9 @@ fn layer_box_blurs_match_direct_convolution_at_any_radius() {
     ];
     let params = [
         FilterParams::GaussianBlur { radius: 4.5 },
+        // 9.3 already reaches past the layer's height with three boxes (edges repeated); a larger radius takes the same
+        // running sums and only made the direct-convolution oracle slow (#15652).
         FilterParams::GaussianBlur { radius: 9.3 },
-        FilterParams::GaussianBlur { radius: 40.0 },
         FilterParams::BoxBlur { radius: 5.0 },
         FilterParams::BoxBlur { radius: 70.0 },
     ];
@@ -184,7 +292,11 @@ fn layer_box_blurs_match_direct_convolution_at_any_radius() {
             SampleType::U16 => 1.0 / 65535.0,
             _ => 0.0,
         } + 2e-5;
-        for p in &params {
+        // Each format sees both blur modes; each radius is covered across formats.
+        for (pi, p) in params.iter().enumerate() {
+            if pi % 2 != i % 2 {
+                continue;
+            }
             let boxes = box_widths(p).expect("a box-pass blur");
             let reach: i32 = boxes.iter().map(|w| (w / 2) as i32).sum();
             let area = crate::output_area(p, s.content_bounds(), canvas, None);
@@ -199,6 +311,24 @@ fn layer_box_blurs_match_direct_convolution_at_any_radius() {
                 let err = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
                 assert!(err <= tol, "{} on {fmt:?} over {out:?}: max error {err}", p.label());
             }
+        }
+    }
+}
+
+/// Both outer strips and the last row task are partial. The horizontal rows kept for
+/// each strip can outnumber the output rows (halo) or fall short (repeated edges).
+#[test]
+fn box_passes_keep_partial_strips_aligned_when_the_row_count_changes() {
+    let out = Rect::new(-7, -3, STRIP + 5, 16);
+    let boxes = boxes_for_gauss(5.0, 3);
+    let reach = boxes.iter().map(|w| (w / 2) as i32).sum();
+    for src in [out.inflate(reach), Rect::new(-2, 0, STRIP, 11)] {
+        let surface = noisy(PixelFormat::RGBA32F, src, 1637);
+        let got = box_passes(&Image::read(&surface, src), out, true, &boxes, true);
+        let want = direct_boxes(&Image::read_clamped(&surface, out.inflate(reach), src), out, &boxes, true);
+        assert_eq!(got.len(), want.len());
+        for (i, (a, b)) in got.iter().zip(&want).enumerate() {
+            assert!((a - b).abs() < 2e-5, "sample {i} from {src:?}: {a} vs {b}");
         }
     }
 }
@@ -281,7 +411,7 @@ fn motion_kernel_matches_the_per_pixel_samples() {
         for (angle, distance) in [(0.0, 1.0), (0.0, 9.0), (30.0, 7.0), (90.0, 12.0), (-45.0, 20.0), (137.0, 33.5), (200.0, 40.0)] {
             let fast = motion(&img, out, &ctx, angle, distance);
             let offs = motion_offsets(angle, distance);
-            let slow = average_samples(&img, out, &ctx, |x, y, pts| pts.extend(offs.iter().map(|&(dx, dy)| (x + dx, y + dy))));
+            let slow = average_samples(&img, out, &ctx, (Edge::Transparent, img.rect), |x, y, pts| pts.extend(offs.iter().map(|&(dx, dy)| (x + dx, y + dy))));
             let err = slow.iter().zip(&fast).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
             assert!(err < 1e-5, "alpha {alpha} angle {angle} distance {distance}: max error {err}");
         }
@@ -411,9 +541,10 @@ fn line_passes_stop_between_passes_when_cancelled() {
     let reach: usize = radii.iter().sum();
     let line: Vec<f32> = (0..(len + 2 * reach) * w).map(|i| (i % 7) as f32 + 1.0).collect();
     let run = |ctl: &Interrupt| {
-        let mut s = Scratch { line: line.clone(), ..Scratch::default() };
+        let mut s = Scratch::new(0, 0);
+        s.line.extend_from_slice(&line);
         let mut dst = vec![0.0f32; len * w];
-        line_passes(&mut dst, w, &radii, &mut s, ctl);
+        line_passes(&mut dst, w, &radii, &mut s, false, ctl);
         dst
     };
     assert!(run(&Interrupt::NONE).iter().all(|v| *v > 0.0));
@@ -439,13 +570,13 @@ fn box_blur_honours_a_cancel_at_every_check() {
     };
     let Some(boxes) = box_widths(&FilterParams::GaussianBlur { radius: 12.0 }) else { panic!("box passes") };
     let out = Rect::new(-5, 3, 155, 80);
-    let want = box_blur(src, &read, out, n, true, &boxes, &Interrupt::NONE).unwrap();
+    let want = box_blur(src, &read, out, (n, true), &boxes, true, &Interrupt::NONE).unwrap();
     let checks = AtomicUsize::new(0);
     let count = || {
         checks.fetch_add(1, Ordering::SeqCst);
         false
     };
-    let got = box_blur(src, &read, out, n, true, &boxes, &Interrupt::cancel_only(&count)).unwrap();
+    let got = box_blur(src, &read, out, (n, true), &boxes, true, &Interrupt::cancel_only(&count)).unwrap();
     assert_eq!(got.len(), want.len());
     for ((ta, a), (tb, b)) in got.iter().zip(&want) {
         assert_eq!(ta, tb);
@@ -455,6 +586,23 @@ fn box_blur_honours_a_cancel_at_every_check() {
     for k in (0..total).step_by((total / 40).max(1)) {
         let seen = AtomicUsize::new(0);
         let cancel = || seen.fetch_add(1, Ordering::SeqCst) >= k;
-        assert!(box_blur(src, &read, out, n, true, &boxes, &Interrupt::cancel_only(&cancel)).is_none(), "cancelled at check {k}");
+        assert!(box_blur(src, &read, out, (n, true), &boxes, true, &Interrupt::cancel_only(&cancel)).is_none(), "cancelled at check {k}");
+    }
+}
+
+/// #14918: Box Blur drops a fractional radius, as Photoshop does. A 1 px white line spreads
+/// over `2 * floor(radius) + 1` pixels, on the direct-kernel path and on the box passes.
+#[test]
+fn box_blur_drops_the_fraction_of_its_radius() {
+    let canvas = Rect::new(0, 0, 41, 30);
+    let mut s = Surface::new(PixelFormat::RGBA8);
+    s.fill_rect(canvas, &[0.0, 0.0, 0.0, 1.0]);
+    s.fill_rect(Rect::new(20, 0, 21, 30), &[1.0, 1.0, 1.0, 1.0]);
+    for (radius, width) in [(2.0f32, 5), (2.4, 5), (2.6, 5), (10.0, 21), (10.7, 21)] {
+        let out = crate::apply(&s, &FilterParams::BoxBlur { radius }, canvas, canvas, None);
+        let lit: Vec<f32> = (0..41).map(|x| out.pixel(x, 15)[0]).filter(|&v| v > 0.5 / 255.0).collect();
+        assert_eq!(lit.len(), width, "radius {radius}: lit pixels {lit:?}");
+        let each = 1.0 / width as f32;
+        assert!(lit.iter().all(|v| (v - each).abs() <= 1.0 / 255.0), "radius {radius}: {lit:?}, want {each} each");
     }
 }

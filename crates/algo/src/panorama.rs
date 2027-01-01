@@ -40,9 +40,9 @@ use crate::transform::Homography;
 
 mod blend;
 
-pub use blend::{Geometry, Photometric, RoiImage, blend_levels, multiband, photometric, seam_labels};
+pub use blend::{BAND_BUDGET, Geometry, Photometric, RoiImage, band_bytes_bound, blend_levels, multiband, photometric, seam_labels, try_multiband_batched};
 #[cfg(test)]
-use blend::{expand, multiband_batched, push_pull, reduce};
+use blend::{band_cost, expand, push_pull, reduce};
 
 /// Photomerge layouts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -414,6 +414,141 @@ pub fn match_pairs(feats: &[ImageFeatures]) -> Vec<PairMatch> {
         Some(PairMatch { a, b, pts_a: inl.iter().map(|&i| dst[i]).collect(), pts_b: inl.iter().map(|&i| src[i]).collect(), homography: hm })
     });
     out.into_iter().flatten().collect()
+}
+
+/// Keep the planar Auto layout for crops that share an integer translation. The feature fit
+/// proposes the displacement, and the pixels confirm it independently of gain and offset.
+/// If any verified pair disagrees, or its correspondences show the offset changing across the
+/// image (scale, rotation or shear), keep the ordinary projective fit.
+pub fn align_translated_crops(imgs: &[PreparedImage], feats: &[ImageFeatures], matches: &[PairMatch], opts: &AlignOptions) -> Option<Alignment> {
+    if opts.layout != Layout::Auto || opts.geometric || imgs.len() != feats.len() {
+        return None;
+    }
+    let mut translated = Vec::with_capacity(matches.len());
+    for pair in matches {
+        let a = imgs.get(pair.a)?;
+        let b = imgs.get(pair.b)?;
+        if pair.pts_a.len() != pair.pts_b.len() {
+            return None;
+        }
+        let mut votes = std::collections::BTreeMap::<(i32, i32), usize>::new();
+        for (pa, pb) in pair.pts_a.iter().zip(&pair.pts_b) {
+            let d = ((pa[0] - pb[0]).round() as i32, (pa[1] - pb[1]).round() as i32);
+            *votes.entry(d).or_default() += 1;
+        }
+        let ((dx, dy), count) = votes.into_iter().max_by_key(|&(_, count)| count)?;
+        if count < 8 || count < pair.pts_a.len().div_ceil(2) {
+            return None;
+        }
+        let supports = |a: &[f64; 2], b: &[f64; 2]| a[0] - b[0] == f64::from(dx) && a[1] - b[1] == f64::from(dy);
+        // One dominant offset can hide a scale change in a narrow overlap. Check the
+        // correspondence support at both ends of each axis before dropping noisy matches.
+        if count != pair.pts_a.len() {
+            let mut by_position: Vec<_> = pair.pts_a.iter().zip(&pair.pts_b).collect();
+            let quarter = by_position.len() / 4;
+            for axis in [0, 1] {
+                by_position.sort_unstable_by(|(_, a), (_, b)| a[axis].total_cmp(&b[axis]));
+                let first = by_position.iter().take(quarter).filter(|(a, b)| supports(a, b)).count();
+                let last = by_position.iter().rev().take(quarter).filter(|(a, b)| supports(a, b)).count();
+                if first <= quarter / 2 || last <= quarter / 2 {
+                    return None;
+                }
+            }
+        }
+        if offset_drift(pair, (dx, dy), (b.0, b.1)) > MAX_TRANSLATION_DRIFT || !confirms_translation(a, b, dx, dy) {
+            return None;
+        }
+        let (pts_a, pts_b) = pair.pts_a.iter().zip(&pair.pts_b).filter(|(a, b)| supports(a, b)).map(|(&a, &b)| (a, b)).unzip();
+        translated.push(PairMatch { pts_a, pts_b, ..pair.clone() });
+    }
+    let a = align(feats, &translated, &AlignOptions { layout: Layout::Reposition, ..opts.clone() })?;
+    // Contradictory offsets around a loop or disconnected images still need the original path.
+    (a.rms < 1e-6 && a.placements.iter().all(Option::is_some)).then_some(Alignment { layout: Layout::Perspective, ..a })
+}
+
+/// Largest change of the offset (px) a translation may hide across the whole image.
+const MAX_TRANSLATION_DRIFT: f64 = 2.0;
+
+/// A correspondence's position in image B and how far its offset is from the chosen one.
+type Residual = ([f64; 2], [f64; 2]);
+
+/// How far the offset between a pair's correspondences would change across an image of `size`
+/// if it followed their trend: the least-squares slope of each offset component against each
+/// position, times the image extent, summed over both positions and taken as the larger of the
+/// two components. Every correspondence counts, including those that disagree with `offset` by
+/// more than a pixel: they are what a scale change displaces furthest, so dropping them first
+/// would leave only agreeing matches and hide it. Exact translations have no trend, and a few
+/// noisy matches at the edge of the overlap move it little; a scale change shows even when the
+/// displaced matches are among agreeing ones, because it lines up with position. Without spread
+/// in either position there is no trend to measure along it.
+fn offset_drift(pair: &PairMatch, offset: (i32, i32), size: (usize, usize)) -> f64 {
+    let offset = [f64::from(offset.0), f64::from(offset.1)];
+    let points: Vec<Residual> = pair.pts_a.iter().zip(&pair.pts_b).map(|(a, b)| (*b, [a[0] - b[0] - offset[0], a[1] - b[1] - offset[1]])).collect();
+    let n = points.len() as f64;
+    if n == 0.0 {
+        return 0.0;
+    }
+    let mean = |f: &dyn Fn(&Residual) -> f64| points.iter().map(f).sum::<f64>() / n;
+    let extent = [size.0 as f64, size.1 as f64];
+    let mut worst = 0.0f64;
+    for component in 0..2 {
+        let mean_o = mean(&|p| p.1[component]);
+        let mut total = 0.0;
+        for (axis, extent) in extent.iter().enumerate() {
+            let mean_p = mean(&|p| p.0[axis]);
+            let spread = points.iter().map(|p| (p.0[axis] - mean_p).powi(2)).sum::<f64>();
+            if spread > 0.0 {
+                let cross = points.iter().map(|p| (p.0[axis] - mean_p) * (p.1[component] - mean_o)).sum::<f64>();
+                total += (cross / spread).abs() * extent;
+            }
+        }
+        worst = worst.max(total);
+    }
+    worst
+}
+
+/// Check four separate regions of the overlap. A mistaken shift on a largely flat image can
+/// correlate well overall; each region must carry enough detail and match after a tone change.
+fn confirms_translation(a: &PreparedImage, b: &PreparedImage, dx: i32, dy: i32) -> bool {
+    let (aw, ah, al, av) = a;
+    let (bw, bh, bl, bv) = b;
+    if aw.checked_mul(*ah) != Some(al.len()) || bw.checked_mul(*bh) != Some(bl.len()) || [aw, ah, bw, bh].iter().any(|&&side| side > i32::MAX as usize) {
+        return false;
+    }
+    let (dx, dy) = (i64::from(dx), i64::from(dy));
+    let (x0, y0) = (dx.max(0), dy.max(0));
+    let (x1, y1) = ((*aw as i64).min(dx + *bw as i64), (*ah as i64).min(dy + *bh as i64));
+    if x1 - x0 < 32 || y1 - y0 < 32 {
+        return false;
+    }
+    let (xm, ym) = ((x0 + x1) / 2, (y0 + y1) / 2);
+    let step = ((x1 - x0).max(y1 - y0) as usize).div_ceil(128);
+    [(x0, y0, xm, ym), (xm, y0, x1, ym), (x0, ym, xm, y1), (xm, ym, x1, y1)].into_iter().all(|(x0, y0, x1, y1)| {
+        let (mut n, mut sa, mut sb, mut aa, mut bb, mut ab) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        for y in (y0..y1).step_by(step) {
+            for x in (x0..x1).step_by(step) {
+                let i = y as usize * aw + x as usize;
+                let j = (y - dy) as usize * bw + (x - dx) as usize;
+                if av.as_ref().is_some_and(|v| v.get(i) != Some(&true)) || bv.as_ref().is_some_and(|v| v.get(j) != Some(&true)) {
+                    continue;
+                }
+                let (Some(&u), Some(&v)) = (al.get(i), bl.get(j)) else { return false };
+                let (u, v) = (f64::from(u), f64::from(v));
+                n += 1.0;
+                sa += u;
+                sb += v;
+                aa += u * u;
+                bb += v * v;
+                ab += u * v;
+            }
+        }
+        if n < 64.0 {
+            return false;
+        }
+        let (va, vb) = (aa - sa * sa / n, bb - sb * sb / n);
+        let covariance = ab - sa * sb / n;
+        va > n * 0.0001 && vb > n * 0.0001 && covariance > 0.95 * (va * vb).sqrt()
+    })
 }
 
 /// Focal length (px) of a rotating camera from a homography between two of its images (image
@@ -897,6 +1032,16 @@ mod tests {
     }
 
     #[test]
+    fn an_oversized_level_count_is_clamped() {
+        let (w, h) = (4, 4);
+        let img = RoiImage { x0: 0, y0: 0, w, h, ch: 1, px: vec![0.5; w * h], alpha: vec![1.0; w * h] };
+        let (out, cov) = multiband(w, h, &[img], &[vec![1.0; w * h]], usize::MAX).unwrap();
+        assert_eq!(out.len(), w * h);
+        assert!(out.iter().all(|v| (v - 0.5).abs() < 1e-5), "{out:?}");
+        assert!(cov.iter().all(|c| *c == 1.0), "{cov:?}");
+    }
+
+    #[test]
     fn seams_avoid_disagreement_and_multiband_is_seamless() {
         // Two images over a 120×40 strip, overlapping in 40..80; the second has a bright
         // "moving object" at x 50..58 that the first doesn't.
@@ -929,7 +1074,7 @@ mod tests {
                     .collect()
             })
             .collect();
-        let (out, cov) = multiband(w, h, &imgs, &wts, 4);
+        let (out, cov) = multiband(w, h, &imgs, &wts, 4).unwrap();
         let row: Vec<f32> = (0..w).map(|x| out[20 * w + x]).collect();
         assert!((row[2] - 0.3).abs() < 0.02 && (row[w - 3] - 0.7).abs() < 0.02, "{row:?}");
         let max_jump = row.windows(2).map(|p| (p[1] - p[0]).abs()).fold(0.0f32, f32::max);
@@ -994,3 +1139,6 @@ mod tests {
 /// replaced, kept below verbatim as the reference. Every output must stay bit for bit the same.
 #[cfg(test)]
 mod parallel_tests;
+
+#[cfg(test)]
+mod photomerge_tone_drift_tests;
